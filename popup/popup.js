@@ -294,11 +294,6 @@ chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
 				carouselEl.style.opacity = "1";
 			}, 1000);
 		}
-	} else if (request.msg === "shelfScanProgress") {
-		var loadingText = document.querySelector("#shelf_loading small");
-		if (loadingText) {
-			loadingText.textContent = "Scanning books (" + request.count + "+)";
-		}
 	} else if (request.msg === "shelfScanComplete") {
 		document.getElementById("shelf_loading").classList.add("d-none");
 		if (request.shelves && request.shelves.length > 0) {
@@ -1737,7 +1732,7 @@ function loadShelvesForUser(goodreadsID) {
 
 	picker.classList.remove("d-none");
 	loading.classList.remove("d-none");
-	loading.querySelector("small").textContent = "Scanning books (0+)";
+	loading.querySelector("small").textContent = "Loading shelves...";
 	errorEl.classList.add("d-none");
 	listEl.innerHTML = "";
 

@@ -453,6 +453,7 @@ var Analytics = (function () {
 	 *                       available_count, hold_count, new_available_count,
 	 *                       library_count, failed_library_count, library_domains,
 	 *                       failed_domains, duration_ms, truncated_by_free_limit,
+	 *                       goodreads_capped_shelves,
 	 *                       is_first_scan }
 	 */
 	function trackScanCompleted(scan, props) {
@@ -462,10 +463,11 @@ var Analytics = (function () {
 	/**
 	 * The whole scan failed. Stages:
 	 *   goodreads_unreachable  goodreads.com didn't respond
-	 *   goodreads_error        the shelf feed request failed (http_status / timed_out)
-	 *   goodreads_not_feed     got a web page instead of a feed (private profile,
-	 *                          bad ID, or a block page)
-	 *   goodreads_format       feed items couldn't be read — Goodreads changed its feed
+	 *   goodreads_error        the shelf widget request failed (http_status / timed_out)
+	 *   goodreads_not_feed     got no shelf widget back (private profile, bad ID,
+	 *                          or a block page)
+	 *   goodreads_format       widget books couldn't be read — Goodreads changed its
+	 *                          widget markup
 	 *   empty_shelves          read fine, but the selected shelves are empty
 	 *   overdrive              every library failed (see library_scan_failed)
 	 *

@@ -453,7 +453,8 @@ var Analytics = (function () {
 	 *                       available_count, hold_count, new_available_count,
 	 *                       library_count, failed_library_count, library_domains,
 	 *                       failed_domains, duration_ms, truncated_by_free_limit,
-	 *                       goodreads_capped_shelves,
+	 *                       goodreads_capped_shelves, goodreads_source ("list",
+	 *                       "widget" or "list+widget"),
 	 *                       is_first_scan }
 	 */
 	function trackScanCompleted(scan, props) {

@@ -33,6 +33,17 @@ _Library Scan uses PostHog to collect usage analytics, error reports, and record
 
 <a href="https://chrome.google.com/webstore/detail/mfckggnkebdpaocogfekaaicafooeiik" target="_blank" rel="noopener"><img src="https://github.com/isaacbock/library-scan/blob/master/media/Chrome%20Web%20Store.png?raw=true" height=100 alt="Available in the Chrome Web Store"></a>
 
+### Running from source
+
+Create `background/api_keys.js`, which is not in the repository because it holds the analytics keys. With empty keys, analytics is turned off:
+
+```js
+var POSTHOG_TOKEN = "";
+var POSTHOG_HOST = "";
+```
+
+Then open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and choose the repository folder.
+
 ## Permissions
 
 Library Scan only reads public Goodreads shelves and OverDrive library pages. Tutorials and support available at isaacbock.com/library-scan.

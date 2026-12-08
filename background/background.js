@@ -196,14 +196,49 @@ const STALE_SCAN_MS = 10 * 60 * 1000;
 const PRO_RECHECK_MS = 6 * 60 * 60 * 1000;
 
 /**
- * @type {number} Maximum RSS pages for free users (100 books per page)
+ * Goodreads retired its shelf RSS feeds (list_rss now returns 404). Shelves
+ * are now read in one of two ways:
+ *
+ * 1. The shelf list page (/review/list/<id>), using the browser's Goodreads
+ *    sign-in. It pages through the whole shelf, 100 books at a time. Signed
+ *    out, Goodreads redirects it to the sign-in page.
+ * 2. Otherwise, the public "custom widget" (/review/custom_widget/<id>). It
+ *    returns at most 100 books and ignores &page=, so larger shelves are asked
+ *    for in many sort orders, then in random order, and the results merged
+ *    until the count from the user's profile is reached or a request cap is
+ *    hit. Very large shelves may still come back incomplete.
+ *
+ * Free scans read only the first 100 books either way.
  */
-const FREE_MAX_RSS_PAGES = 1;
 
 /**
- * @type {number} Maximum RSS pages for Pro users (effectively unlimited)
+ * @type {number} Books per shelf list page, and the most the widget returns
  */
-const PRO_MAX_RSS_PAGES = 100;
+const GOODREADS_PAGE_SIZE = 100;
+
+/**
+ * @type {number} Most shelf list pages read per shelf (10,000 books)
+ */
+const LIST_MAX_PAGES = 100;
+
+/**
+ * @type {number} Most widget requests per shelf, sort orders and random
+ * requests together. About 98% of an 871-book shelf in testing.
+ */
+const WIDGET_MAX_REQUESTS = 50;
+
+/**
+ * Widget sort orders, the most productive first. The first one alone gives
+ * the 100 most recently added books.
+ *
+ * @type {{sort: string, order: string}[]}
+ */
+const WIDGET_SORT_ORDERS = [
+	"date_added", "title", "author", "rating", "avg_rating",
+	"num_ratings", "date_pub", "num_pages", "position",
+].flatMap(function (sort) {
+	return [{ sort: sort, order: "d" }, { sort: sort, order: "a" }];
+});
 
 /**
  * @type {number} Wait before retrying an OverDrive search that hit a brief
@@ -467,61 +502,312 @@ function formatElapsedTime(minutes) {
 }
 
 /**
- * Fetch the list of shelves for a Goodreads user by scraping their review list page.
+ * Fetch the list of shelves for a Goodreads user from their public profile
+ * page, which lists every shelf with its book count.
  *
  * @param {string} goodreadsID  Numeric Goodreads user ID
  * @returns {Promise<Object>} { shelves: string[], counts: Object<string, number> }
  */
 async function fetchShelves(goodreadsID) {
-	console.log("Fetching shelves via RSS for user: " + goodreadsID);
+	console.log("Fetching shelves from profile for user: " + goodreadsID);
+	const profileURL = "https://www.goodreads.com/user/show/" + encodeURIComponent(goodreadsID);
+	const response = await fetchWithTimeout(profileURL, {}, 15000);
+	const html = await response.text();
+
 	const shelfCounts = {};
-	const shelfRegex = /<user_shelves>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/user_shelves>/g;
-	let totalScanned = 0;
-	let prevFirstGuid = null;
-
-	for (let page = 1; page <= PRO_MAX_RSS_PAGES; page++) {
-		const rssURL =
-			"https://www.goodreads.com/review/list_rss/" +
-			goodreadsID +
-			"?shelf=%23ALL%23&page=" + page;
-
-		const response = await fetchWithTimeout(rssURL, {}, 15000);
-		const xml = await response.text();
-
-		// Count items to know when we've reached the last page
-		const itemCount = (xml.match(/<item>/g) || []).length;
-		if (itemCount === 0) break;
-
-		// Guard against a feed that ignores &page= and repeats itself
-		const firstGuid = (xml.match(/<guid>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/guid>/) || [])[1];
-		if (firstGuid && firstGuid === prevFirstGuid) break;
-		prevFirstGuid = firstGuid;
-
-		totalScanned += itemCount;
-		// Send progress to popup
-		chrome.runtime.sendMessage({ msg: "shelfScanProgress", count: totalScanned }).catch(() => {});
-
-		let match;
-		while ((match = shelfRegex.exec(xml)) !== null) {
-			const value = match[1].trim();
-			if (value) {
-				// A book can be on multiple shelves (comma-separated)
-				value.split(",").forEach(function (s) {
-					var name = s.trim();
-					if (name) {
-						shelfCounts[name] = (shelfCounts[name] || 0) + 1;
-					}
-				});
-			} else {
-				// Empty <user_shelves> means the book is on the default "read" shelf
-				shelfCounts["read"] = (shelfCounts["read"] || 0) + 1;
-			}
+	// <a class="actionLinkLite userShowPageShelfListItem" href="/review/list/1?shelf=to-read">
+	//   to-read&lrm; (871) </a>
+	// Custom shelves link with ?tag= instead of ?shelf=
+	const shelfRegex = /userShowPageShelfListItem"\s+href="[^"]*?[?&](?:amp;)?(?:shelf|tag)=([^"&]+)"[^>]*>[\s\S]*?\(([\d,]+)\)\s*<\/a>/g;
+	let match;
+	while ((match = shelfRegex.exec(html)) !== null) {
+		let name;
+		try {
+			name = decodeURIComponent(decodeHtmlEntities(match[1]).replace(/\+/g, " ")).trim();
+		} catch (e) {
+			continue;
+		}
+		if (name) {
+			shelfCounts[name] = parseInt(match[2].replace(/,/g, ""), 10) || 0;
 		}
 	}
 
 	var shelves = Object.keys(shelfCounts);
 	console.log("Found shelves: " + shelves.join(", "));
 	return { shelves: shelves, counts: shelfCounts };
+}
+
+/**
+ * Decode the HTML entities Goodreads uses in its widget and profile markup.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function decodeHtmlEntities(text) {
+	const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", lrm: "", rlm: "" };
+	return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, function (whole, code) {
+		if (code[0] === "#") {
+			const n = code[1] === "x" || code[1] === "X" ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+			return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole;
+		}
+		const key = code.toLowerCase();
+		return Object.prototype.hasOwnProperty.call(named, key) ? named[key] : whole;
+	});
+}
+
+/**
+ * Turn a fragment of widget HTML into plain text.
+ *
+ * @param {string} html
+ * @returns {string}
+ */
+function widgetText(html) {
+	return decodeHtmlEntities(html.replace(/<[^>]*>/g, "")).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Fetch up to 100 books from one Goodreads shelf through the public custom
+ * widget (https://www.goodreads.com/review/custom_widget/<id>), which answers
+ * with JavaScript that document.write()s the shelf as HTML.
+ *
+ * The widget_id must be unique per request: Goodreads caches the widget by
+ * that ID, and a repeated ID returns whatever shelf was first asked for under
+ * it. Without a widget_id the parameters are ignored and a 5-book default
+ * widget comes back.
+ *
+ * @param {string} goodreadsID  Numeric Goodreads user ID
+ * @param {string} shelfName    Shelf to read, e.g. "to-read"
+ * @param {{sort: string, order: string}} sortOrder  One of WIDGET_SORT_ORDERS
+ * @returns {Promise<{title: string, author: string}[]>} Books in widget order
+ */
+async function fetchWidgetShelf(goodreadsID, shelfName, sortOrder) {
+	const params = new URLSearchParams({
+		shelf: shelfName,
+		num_books: String(GOODREADS_PAGE_SIZE),
+		sort: sortOrder.sort,
+		order: sortOrder.order,
+		widget_id: "ls" + Date.now() + Math.floor(Math.random() * 1e9),
+	});
+	const widgetURL =
+		"https://www.goodreads.com/review/custom_widget/" +
+		encodeURIComponent(goodreadsID) +
+		".library-scan?" + params.toString();
+
+	const response = await fetchWithTimeout(widgetURL);
+	const script = await response.text();
+
+	// var widget_code = '<div class="gr_custom_container_...">...</div>';
+	const codeMatch = script.match(/widget_code\s*=\s*'((?:[^'\\]|\\[\s\S])*)'/);
+	const html = codeMatch
+		? codeMatch[1].replace(/\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g, function (whole, esc) {
+			if (esc[0] === "u" && esc.length === 5) return String.fromCharCode(parseInt(esc.slice(1), 16));
+			if (esc[0] === "x" && esc.length === 3) return String.fromCharCode(parseInt(esc.slice(1), 16));
+			if (esc === "n") return "\n";
+			if (esc === "r") return "\r";
+			if (esc === "t") return "\t";
+			return esc;
+		})
+		: "";
+
+	// A bad ID or unreadable profile gets "This Goodreads widget is not
+	// correct" (or a block page) instead of a shelf container
+	if (html.indexOf("gr_custom_container_") === -1) {
+		const notShelfErr = new Error("Goodreads returned no shelf widget");
+		notShelfErr.stage = "goodreads_not_feed";
+		throw notShelfErr;
+	}
+
+	const titleRegex = /class="gr_custom_title_[^"]*"[^>]*>\s*<a[^>]*>([\s\S]*?)<\/a>/;
+	const authorRegex = /class="gr_custom_author_[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/;
+	const blocks = html.split(/class="gr_custom_each_container_[^"]*"/).slice(1);
+	const books = [];
+	blocks.forEach(function (block) {
+		const titleMatch = block.match(titleRegex);
+		const authorMatch = block.match(authorRegex);
+		const title = titleMatch ? widgetText(titleMatch[1]) : "";
+		const author = authorMatch ? widgetText(authorMatch[1]) : "";
+		if (title && author) books.push({ title, author });
+	});
+
+	// Books listed but none readable: Goodreads changed its widget markup
+	if (blocks.length > 0 && books.length === 0) {
+		const formatErr = new Error("Goodreads shelf widget books have no readable title/author");
+		formatErr.name = "GoodreadsFeedFormatError";
+		formatErr.stage = "goodreads_format";
+		throw formatErr;
+	}
+
+	books.listedCount = blocks.length;
+	return books;
+}
+
+/**
+ * Turn Goodreads' "Last, First" author order into "First Last", which is
+ * what OverDrive searches match best.
+ *
+ * @param {string} name  e.g. "Warren, Robert Penn"
+ * @returns {string}     e.g. "Robert Penn Warren"
+ */
+function flipAuthorName(name) {
+	const match = name.match(/^([^,]+),\s*(.+)$/);
+	return match ? match[2] + " " + match[1] : name;
+}
+
+/**
+ * Read one page of a shelf from the shelf list page, which needs the
+ * browser's Goodreads sign-in.
+ *
+ * @param {string} goodreadsID  Numeric Goodreads user ID
+ * @param {string} shelfName    Shelf to read, e.g. "to-read"
+ * @param {number} page         Page number, from 1
+ * @returns {Promise<{books: {title: string, author: string}[], rows: number, firstReviewId: string}|null>}
+ *          null when Goodreads sent the sign-in page instead
+ */
+async function fetchListPage(goodreadsID, shelfName, page) {
+	const params = new URLSearchParams({
+		shelf: shelfName,
+		per_page: String(GOODREADS_PAGE_SIZE),
+		page: String(page),
+	});
+	const listURL =
+		"https://www.goodreads.com/review/list/" +
+		encodeURIComponent(goodreadsID) + "?" + params.toString();
+
+	const response = await fetchWithTimeout(listURL, { credentials: "include" });
+	if (response.url.indexOf("/user/sign_in") !== -1) return null;
+	const html = await response.text();
+
+	// <tr id="review_1470561325" class="bookalike review"> ... </tr>
+	const rows = html.split(/<tr id="review_/).slice(1);
+	const titleRegex = /class="field title"[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/;
+	const authorRegex = /class="field author"[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/;
+	const books = [];
+	rows.forEach(function (row) {
+		const titleMatch = row.match(titleRegex);
+		const authorMatch = row.match(authorRegex);
+		// Drop the series, e.g. "(The Hunger Games, #2)", as the widget does
+		const title = titleMatch
+			? widgetText(titleMatch[1].replace(/<span class="darkGreyText">[\s\S]*?<\/span>/g, ""))
+			: "";
+		const author = authorMatch ? flipAuthorName(widgetText(authorMatch[1])) : "";
+		if (title && author) books.push({ title, author });
+	});
+
+	if (rows.length > 0 && books.length === 0) {
+		const formatErr = new Error("Goodreads shelf page rows have no readable title/author");
+		formatErr.name = "GoodreadsFeedFormatError";
+		formatErr.stage = "goodreads_format";
+		throw formatErr;
+	}
+
+	return { books: books, rows: rows.length, firstReviewId: rows.length ? rows[0].split('"')[0] : "" };
+}
+
+/**
+ * Read the books on one Goodreads shelf: from the shelf list page when the
+ * browser is signed in to Goodreads, otherwise from the public widget.
+ *
+ * @param {string}  goodreadsID  Numeric Goodreads user ID
+ * @param {string}  shelfName    Shelf to read, e.g. "to-read"
+ * @param {boolean} isPro        Free scans read only the first 100 books
+ * @param {function(): Promise<number|undefined>} getShelfCount
+ *                               The shelf's book count from the profile, if known
+ * @param {function(): boolean} isCurrent  False once this scan is superseded
+ * @returns {Promise<{books: {title: string, author: string}[], source: string, truncated: boolean, capped: boolean}>}
+ *          truncated: a free scan left books out; capped: the widget couldn't reach every book
+ */
+async function readShelf(goodreadsID, shelfName, isPro, getShelfCount, isCurrent) {
+	const maxPages = isPro ? LIST_MAX_PAGES : 1;
+
+	// 1. Shelf list page, signed in
+	try {
+		const books = [];
+		let prevFirstReviewId = null;
+		let signedIn = true;
+		let lastRows = 0;
+		for (let page = 1; page <= maxPages && isCurrent(); page++) {
+			const result = await fetchListPage(goodreadsID, shelfName, page);
+			if (!result) {
+				signedIn = false;
+				break;
+			}
+			// An empty first page may be a layout we don't recognise: let the
+			// widget decide whether the shelf is really empty
+			if (page === 1 && result.rows === 0) {
+				signedIn = false;
+				break;
+			}
+			// Guard against a page that ignores &page= and repeats itself
+			if (result.firstReviewId && result.firstReviewId === prevFirstReviewId) break;
+			prevFirstReviewId = result.firstReviewId;
+
+			result.books.forEach(function (book) { books.push(book); });
+			lastRows = result.rows;
+			console.log("Goodreads list shelf=" + shelfName + " page " + page + ": " + result.rows + " books");
+			if (result.rows < GOODREADS_PAGE_SIZE) break;
+		}
+		if (signedIn) {
+			return {
+				books: books,
+				source: "list",
+				truncated: !isPro && lastRows >= GOODREADS_PAGE_SIZE,
+				capped: false,
+			};
+		}
+		console.log("Not signed in to Goodreads; reading shelf " + shelfName + " from the widget.");
+	} catch (err) {
+		if (err.stage === "goodreads_format") {
+			// Report the markup change, but still try the widget
+			Analytics.trackError("scan", err, { handled: true });
+		}
+		console.log("Goodreads shelf page failed; reading shelf " + shelfName + " from the widget.", err);
+	}
+
+	// 2. Public widget
+	const books = [];
+	const seen = new Set();
+	const addBooks = function (found) {
+		found.forEach(function (book) {
+			const key = book.title.toLowerCase() + "|||" + book.author.toLowerCase();
+			if (!seen.has(key)) {
+				seen.add(key);
+				books.push(book);
+			}
+		});
+	};
+
+	const first = await fetchWidgetShelf(goodreadsID, shelfName, WIDGET_SORT_ORDERS[0]);
+	addBooks(first);
+	if (first.listedCount < GOODREADS_PAGE_SIZE) {
+		return { books: books, source: "widget", truncated: false, capped: false };
+	}
+	if (!isPro) {
+		return { books: books, source: "widget", truncated: true, capped: false };
+	}
+
+	const target = await getShelfCount();
+	let requests = 1;
+	const done = function () {
+		return !isCurrent() || requests >= WIDGET_MAX_REQUESTS || (target && seen.size >= target);
+	};
+	for (let o = 1; o < WIDGET_SORT_ORDERS.length && !done(); o++) {
+		addBooks(await fetchWidgetShelf(goodreadsID, shelfName, WIDGET_SORT_ORDERS[o]));
+		requests++;
+	}
+	// Random order keeps finding books the fixed orders miss, but only worth
+	// it when the profile count says how many are still missing
+	while (target && !done()) {
+		addBooks(await fetchWidgetShelf(goodreadsID, shelfName, { sort: "random", order: "a" }));
+		requests++;
+	}
+
+	console.log("Goodreads widget shelf=" + shelfName + ": " + seen.size + (target ? " of " + target : "") + " books in " + requests + " requests");
+	return {
+		books: books,
+		source: "widget",
+		truncated: false,
+		capped: !target || seen.size < target,
+	};
 }
 
 /**
@@ -671,7 +957,6 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 		});
 		isPro = !!proResult.isPro;
 	}
-	const MAX_RSS_PAGES = isPro ? PRO_MAX_RSS_PAGES : FREE_MAX_RSS_PAGES;
 	scanMeta.isPro = isPro;
 
 	// Resolve shelves: use provided list, or fall back to storage, or default to ["to-read"]
@@ -722,97 +1007,45 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 	try {
 		let ToRead = [];
 		const seenTitles = new Set();
-		// Free scans read one feed page; a full page means more books were left out
+		// A free scan left books out of a full shelf
 		let truncatedByFreeLimit = false;
-		// Pages with fewer than 100 books that still had more pages after them
-		let shortPagesMidShelf = 0;
+		// Shelves the widget couldn't read in full
+		let cappedShelves = 0;
+		// How each shelf was read: "list" (signed in) or "widget"
+		const goodreadsSources = new Set();
+		const isCurrent = function () { return myScanId === currentScanId; };
+
+		// Shelf counts from the profile, fetched only if the widget needs them
+		let shelfCountsPromise = null;
+		const getShelfCount = function (shelfName) {
+			return function () {
+				if (!shelfCountsPromise) {
+					shelfCountsPromise = fetchShelves(goodreadsID)
+						.then(function (result) { return result.counts; })
+						.catch(function () { return {}; });
+				}
+				return shelfCountsPromise.then(function (counts) { return counts[shelfName]; });
+			};
+		};
 
 		// Iterate through each shelf sequentially to avoid rate limiting
-		for (let s = 0; s < shelves.length && myScanId === currentScanId; s++) {
+		for (let s = 0; s < shelves.length && isCurrent(); s++) {
 			const shelfName = shelves[s];
 			console.log("Fetching shelf: " + shelfName);
-			let prevPageShort = false;
-			let prevFirstGuid = null;
+			const shelf = await readShelf(goodreadsID, shelfName, isPro, getShelfCount(shelfName), isCurrent);
+			goodreadsSources.add(shelf.source);
+			if (shelf.truncated) truncatedByFreeLimit = true;
+			if (shelf.capped) cappedShelves++;
 
-			// Fetch up to MAX_RSS_PAGES pages (100 books per page) from Goodreads RSS feed
-			for (let page = 1; page <= MAX_RSS_PAGES && myScanId === currentScanId; page++) {
-				const rssURL =
-					"https://www.goodreads.com/review/list_rss/" +
-					goodreadsID +
-					"?shelf=" + encodeURIComponent(shelfName) +
-					"&page=" + page;
-
-				const response = await fetchWithTimeout(rssURL);
-				const xmlString = await response.text();
-
-				// A private or missing profile, or a block page, comes back as
-				// a web page rather than a feed
-				if (xmlString.indexOf("<rss") === -1) {
-					const notFeedErr = new Error("Goodreads returned a web page instead of a shelf feed");
-					notFeedErr.stage = "goodreads_not_feed";
-					throw notFeedErr;
+			shelf.books.forEach(function (book) {
+				// Deduplicate across shelves by title+author
+				const key = book.title.toLowerCase() + "|||" + book.author.toLowerCase();
+				if (!seenTitles.has(key)) {
+					seenTitles.add(key);
+					ToRead.push(book);
 				}
-
-				// Parse RSS XML items using regex (DOMParser not available in service workers)
-				const itemRegex = /<item>([\s\S]*?)<\/item>/g;
-				const titleRegex = /<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/;
-				const authorRegex = /<author_name>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/author_name>/;
-				let itemMatch;
-				let itemCount = 0;
-				let parsedCount = 0;
-
-				while ((itemMatch = itemRegex.exec(xmlString)) !== null) {
-					itemCount++;
-					const itemXml = itemMatch[1];
-					const titleMatch = itemXml.match(titleRegex);
-					const authorMatch = itemXml.match(authorRegex);
-					const title = titleMatch ? titleMatch[1].trim() : null;
-					const author = authorMatch ? authorMatch[1].trim() : null;
-					if (title && author) {
-						parsedCount++;
-						// Deduplicate across shelves by title+author
-						const key = title.toLowerCase() + "|||" + author.toLowerCase();
-						if (!seenTitles.has(key)) {
-							seenTitles.add(key);
-							ToRead.push({ title, author });
-						}
-					}
-				}
-
-				// If no items on this page, we've reached the end of this shelf
-				if (itemCount === 0) {
-					break;
-				}
-
-				// Books listed but none readable: Goodreads changed its feed format
-				if (parsedCount === 0) {
-					const formatErr = new Error("Goodreads shelf feed items have no readable title/author");
-					formatErr.name = "GoodreadsFeedFormatError";
-					formatErr.stage = "goodreads_format";
-					throw formatErr;
-				}
-
-				if (!isPro && page === MAX_RSS_PAGES && itemCount >= 100) {
-					truncatedByFreeLimit = true;
-				}
-
-				console.log("Goodreads RSS shelf=" + shelfName + " page " + page + ": " + itemCount + " books");
-
-				// Only an empty page marks the end. Goodreads sometimes leaves a
-				// book out of a page (99 instead of 100) even when more pages
-				// follow; count those so analytics shows how often it happens.
-				if (prevPageShort) {
-					shortPagesMidShelf++;
-				}
-				prevPageShort = itemCount < 100;
-
-				// Guard against a feed that ignores &page= and repeats itself
-				const firstGuid = (xmlString.match(/<guid>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/guid>/) || [])[1];
-				if (firstGuid && firstGuid === prevFirstGuid) {
-					break;
-				}
-				prevFirstGuid = firstGuid;
-			}
+			});
+			console.log("Goodreads shelf " + shelfName + " (" + shelf.source + "): " + shelf.books.length + " books");
 		}
 
 		if (myScanId !== currentScanId) {
@@ -827,7 +1060,8 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 
 		scanMeta.booksChecked = ToRead.length;
 		scanMeta.truncatedByFreeLimit = truncatedByFreeLimit;
-		scanMeta.shortPagesMidShelf = shortPagesMidShelf;
+		scanMeta.cappedShelves = cappedShelves;
+		scanMeta.goodreadsSource = Array.from(goodreadsSources).sort().join("+");
 		scanMeta.shelfCount = shelves.length;
 
 		if (ToRead.length === 0) {
@@ -1244,7 +1478,8 @@ async function queryOverdrive(ToRead, overdriveURLs, myScanId, goodreadsID, scan
 				failed_domains: failedLibraries.map(hostOf),
 				duration_ms: Date.now() - scanMeta.startedAt,
 				truncated_by_free_limit: !!scanMeta.truncatedByFreeLimit,
-				goodreads_short_pages: scanMeta.shortPagesMidShelf || 0,
+				goodreads_capped_shelves: scanMeta.cappedShelves || 0,
+				goodreads_source: scanMeta.goodreadsSource,
 				books_skipped: skippedBooks,
 				is_first_scan: !prev.BookAvailability,
 			});

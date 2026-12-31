@@ -104,7 +104,7 @@ document.addEventListener("DOMContentLoaded", function () {
 			chrome.storage.local.set({ goodreadsID: parsed }, function () {
 				if (changed) trackSettingChange("goodreads_profile");
 			});
-			loadShelvesForUser(parsed);
+			showShelves(changed);
 		} else {
 			// Restore previous valid value
 			var lastValid = this.getAttribute("data-last-valid");
@@ -120,7 +120,26 @@ document.addEventListener("DOMContentLoaded", function () {
 	// Refresh shelves button
 	document.getElementById("refresh_shelves").addEventListener("click", function () {
 		var id = parseGoodreadsID(document.getElementById("goodreadsID").value);
-		if (id) loadShelvesForUser(id);
+		if (id) loadShelvesFromProfile(id);
+	});
+
+	// Add a shelf by name (Pro)
+	document.getElementById("add_shelf_open").addEventListener("click", function () {
+		toggleAddShelfForm(true);
+		document.getElementById("add_shelf_input").focus();
+	});
+	document.getElementById("add_shelf_btn").addEventListener("click", addShelfByName);
+	document.getElementById("add_shelf_input").addEventListener("keydown", function (e) {
+		if (e.key === "Enter") addShelfByName();
+	});
+
+	// The shelves were read from the user's Goodreads profile page
+	chrome.storage.onChanged.addListener(function (changes, area) {
+		if (area === "local" && changes.shelvesReadAt && changes.shelvesReadAt.newValue) {
+			setShelfStatus("shelf_status");
+			shelfLoadFailed = false;
+			showShelves();
+		}
 	});
 
 	// Scan now button (settings)
@@ -249,7 +268,7 @@ document.addEventListener("DOMContentLoaded", function () {
 	extpay.onPaid.addListener(function (user) {
 		chrome.storage.local.set({ isPro: true });
 		applyProStatus(true);
-		refreshShelfPickerFromStorage();
+		showShelves();
 		// Whichever context observes the payment first reports it; the
 		// storage guard inside trackPurchase prevents double-counting.
 		Analytics.linkPaidUser(user).then(function () {
@@ -268,7 +287,7 @@ document.addEventListener("DOMContentLoaded", function () {
 	chrome.storage.onChanged.addListener(function (changes, area) {
 		if (area === "local" && changes.isPro) {
 			applyProStatus(!!changes.isPro.newValue);
-			refreshShelfPickerFromStorage();
+			showShelves();
 		}
 	});
 
@@ -280,6 +299,11 @@ document.addEventListener("DOMContentLoaded", function () {
 chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
 	if (request.msg === "In Progress") {
 		loadingScreen(request);
+	} else if (request.msg === "GoodreadsProgress") {
+		// Large shelves take a while to read before OverDrive starts
+		document.getElementById("loading_text").textContent = "Reading your Goodreads shelves...";
+		document.getElementById("loading_count").textContent =
+			request.count + (request.count === 1 ? " book" : " books");
 	} else if (request.msg === "CarouselMsg") {
 		const carouselEl = document.getElementById("loading_carousel_message");
 		if (carouselEl.textContent.trim() !== request.text) {
@@ -294,31 +318,14 @@ chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
 				carouselEl.style.opacity = "1";
 			}, 1000);
 		}
-	} else if (request.msg === "shelfScanProgress") {
-		var loadingText = document.querySelector("#shelf_loading small");
-		if (loadingText) {
-			loadingText.textContent = "Scanning books (" + request.count + "+)";
-		}
-	} else if (request.msg === "shelfScanComplete") {
-		document.getElementById("shelf_loading").classList.add("d-none");
-		if (request.shelves && request.shelves.length > 0) {
-			chrome.storage.local.get(["selectedShelves"], function (result) {
-				renderShelfPicker(request.shelves, result.selectedShelves || ["to-read"], request.counts || {});
-			});
-		}
 	} else if (request.msg === "Complete") {
 		// Whether the user was watching the scan (loading view visible) —
 		// decides below if we yank them over to the Library tab.
 		var wasWatchingScan = !document.getElementById("home_loading").classList.contains("d-none");
 		// Reset Loading view statistics to default
-		document.getElementById("loading_text").textContent = "Downloading Goodreads Books...";
+		resetLoadingProgress();
 		document.getElementById("loading_carousel_message").innerHTML =
 			"<em>We'll scan your selected Goodreads shelves to find titles already available at your local OverDrive library.</em>";
-		const loadingBar = document.getElementById("loading_bar");
-		loadingBar.setAttribute("aria-valuemax", "200");
-		loadingBar.setAttribute("aria-valuenow", "0");
-		loadingBar.style.width = "0%";
-		document.getElementById("loading_count").textContent = "";
 		// "Last refreshed: just now"
 		document.getElementById("time_since_refresh").textContent = "Just now";
 		// Remove any old failure messages
@@ -508,7 +515,7 @@ function applyDetectedID(id, btn, hint, input) {
 	hint.style.color = "";
 	// Load shelves if this is the settings input
 	if (input.id === "goodreadsID") {
-		loadShelvesForUser(id);
+		showShelves(changed);
 	}
 	// Re-validate wizard if applicable
 	validateWizard();
@@ -518,16 +525,87 @@ function applyDetectedID(id, btn, hint, input) {
  * Retrieve user data from Chrome local storage & configure view based on login status
  */
 function loadUserData() {
-	// Check for real internet connectivity with a lightweight fetch,
-	// then proceed to load data or show the offline empty state.
-	checkConnectivity(function (online) {
-		if (!online) {
-			showOfflineState();
-			return;
-		}
-		loadUserDataOnline();
+	// Check for messages first, so nothing shows that a shutdown message would
+	// then replace. A slow answer isn't waited for, but still shows on arrival.
+	Promise.race([
+		StatusMessage.refresh(),
+		new Promise(function (resolve) { setTimeout(resolve, 1500); }),
+	]).then(StatusMessage.get).then(function (status) {
+		showStatus(status);
+		if (status.shutdown) return;
+
+		// Check for real internet connectivity with a lightweight fetch,
+		// then proceed to load data or show the offline empty state.
+		checkConnectivity(function (online) {
+			if (!online) {
+				showOfflineState();
+				return;
+			}
+			loadUserDataOnline();
+		});
 	});
 }
+
+/**
+ * Fill an element with a status message's title, text and link.
+ *
+ * @param {HTMLElement} el
+ * @param {{title: string, message: string, link: string|null, linkText: string}} content
+ */
+function fillStatus(el, content) {
+	el.textContent = "";
+	if (content.title) {
+		var title = document.createElement("div");
+		title.className = "status-title fw-bold";
+		title.textContent = content.title;
+		el.appendChild(title);
+	}
+	el.appendChild(document.createTextNode(content.message));
+	if (content.link) {
+		var link = document.createElement("a");
+		link.href = content.link;
+		// Email links open the mail app; a new tab would be left blank
+		if (!/^mailto:/i.test(content.link)) link.target = "_blank";
+		link.rel = "noopener";
+		link.textContent = content.linkText;
+		el.append(" ", link);
+	}
+}
+
+/**
+ * Show the messages switched on from PostHog (see status.js): a banner above
+ * the popup, or a shutdown message in place of everything in it.
+ *
+ * @param {{banner: Object|null, shutdown: Object|null}} status
+ */
+function showStatus(status) {
+	var wasShutDown = document.body.classList.contains("shutdown");
+	if (wasShutDown && !status.shutdown) {
+		// Back on: start the popup fresh
+		location.reload();
+		return;
+	}
+	document.body.classList.toggle("shutdown", !!status.shutdown);
+	document.getElementById("status_shutdown").classList.toggle("d-none", !status.shutdown);
+	document.getElementById("status_banner").classList.toggle("d-none", !status.banner || !!status.shutdown);
+	if (status.shutdown) {
+		document.body.classList.add("full-height");
+		fillStatus(document.getElementById("status_shutdown_text"), status.shutdown);
+		if (!wasShutDown) Analytics.trackScreenView("shutdown");
+	} else if (status.banner) {
+		var banner = document.getElementById("status_banner");
+		fillStatus(banner, status.banner);
+		var icon = document.createElement("i");
+		icon.className = "fa fa-exclamation-circle me-1";
+		icon.setAttribute("aria-hidden", "true");
+		(banner.querySelector(".status-title") || banner).prepend(icon);
+	}
+}
+
+// A message was switched on, changed or switched off
+chrome.storage.onChanged.addListener(function (changes, area) {
+	if (area === "local" && changes.statusMessage) StatusMessage.get().then(showStatus);
+});
 
 /**
  * Lightweight connectivity check. Fetches a tiny resource to confirm
@@ -602,19 +680,7 @@ function loadUserDataOnline() {
 					addLibraryRow(overdriveURLs[i]);
 				}
 
-				// Restore shelf picker if shelves were previously fetched
-				if (result.availableShelves && result.availableShelves.length > 0) {
-					renderShelfPicker(result.availableShelves, result.selectedShelves || ["to-read"], result.shelfCounts || {});
-				}
-
-				// If a background shelf refresh is running (from scan pipeline), show loading indicator
-				chrome.storage.session.get(["shelf_refresh_in_progress"], function (session) {
-					if (session.shelf_refresh_in_progress) {
-						document.getElementById("shelf_picker").classList.remove("d-none");
-						document.getElementById("shelf_list").innerHTML = "";
-						document.getElementById("shelf_loading").classList.remove("d-none");
-					}
-				});
+				renderShelfPicker(result.availableShelves || [], result.selectedShelves || ["to-read"], result.shelfCounts || {});
 
 				// If a scan is actively running (popup opened mid-scan), show the
 				// loading view immediately instead of stale results — progress
@@ -730,8 +796,8 @@ function wizardComplete() {
 	document.getElementById("library-rows").innerHTML = "";
 	addLibraryRow(overdriveURL);
 
-	// Fetch shelves in background so they're ready in Goodreads settings
-	loadShelvesForUser(goodreadsID);
+	// List the standard shelves in Goodreads settings
+	showShelves(true);
 
 	Analytics.trackWizardCompleted();
 
@@ -869,6 +935,19 @@ function showTab(tabId) {
 }
 
 /**
+ * Set the loading view to the start of a scan: reading Goodreads, which has no
+ * exact total yet, so the bar's track shows moving stripes instead of filling.
+ */
+function resetLoadingProgress() {
+	document.getElementById("loading_text").textContent = "Reading your Goodreads shelves...";
+	document.getElementById("loading_count").textContent = "0 books";
+	document.getElementById("loading_track").classList.add("reading");
+	const loadingBar = document.getElementById("loading_bar");
+	loadingBar.setAttribute("aria-valuenow", "0");
+	loadingBar.style.width = "0%";
+}
+
+/**
  * Display loading screen
  */
 function loadingScreen(request) {
@@ -894,6 +973,7 @@ function loadingScreen(request) {
 		} else {
 			document.getElementById("loading_text").textContent = "Scanning OverDrive library...";
 		}
+		document.getElementById("loading_track").classList.remove("reading");
 		const loadingBar = document.getElementById("loading_bar");
 		loadingBar.setAttribute("aria-valuemax", request.total);
 		loadingBar.setAttribute("aria-valuenow", request.count);
@@ -904,6 +984,8 @@ function loadingScreen(request) {
 		let displayTotal = typeof request.bookTotal !== "undefined" ? request.bookTotal : request.total;
 		document.getElementById("loading_count").textContent =
 			displayCount + " of " + displayTotal + " books";
+	} else {
+		resetLoadingProgress();
 	}
 }
 
@@ -1076,7 +1158,11 @@ function renderBooks(BookAvailability) {
 	}
 
 	// Load previously-available titles to determine "New!" badges
-	chrome.storage.local.get(["PreviouslyAvailable"], function (result) {
+	chrome.storage.local.get(["PreviouslyAvailable", "error"], function (result) {
+		// Another render may have filled the lists while this one waited
+		availableNow.innerHTML = "";
+		availableSoon.innerHTML = "";
+
 		const prevSet = new Set(result.PreviouslyAvailable || []);
 		// Books that are available now but were NOT available last scan
 		const newlyAvailable = new Set();
@@ -1112,8 +1198,9 @@ function renderBooks(BookAvailability) {
 				availableNow.appendChild(createBookCard(Available[i], true, newlyAvailable, "library"));
 			}
 
-			// If books are available, prompt user to leave a review
-			if (Available.length > 0) {
+			// If books are available, prompt user to leave a review (but not
+			// while scans are failing)
+			if (Available.length > 0 && (!result.error || result.error === "None")) {
 				const reviewDiv = document.createElement("div");
 				reviewDiv.className = "d-flex align-items-center justify-content-center grid-full-width pb-3";
 				reviewDiv.style.paddingTop = "10px";
@@ -1178,6 +1265,7 @@ function renderBooks(BookAvailability) {
  *                                  refresh_button, settings, retry or no_results
  */
 function reloadData(goodreadsID, overdriveURLs, shelves, trigger) {
+	resetLoadingProgress();
 	if (goodreadsID === undefined || overdriveURLs === undefined) {
 		chrome.storage.local.get(
 			["goodreadsID", "overdriveURLs", "selectedShelves"],
@@ -1272,6 +1360,17 @@ function saveUserData() {
 function goodreadsError() {
 	Analytics.trackScreenView("settings_goodreads");
 	document.getElementById("goodreads_fail").classList.remove("d-none");
+	// Say what went wrong: the shelf was empty, Goodreads itself is blocking
+	// requests, or (otherwise) the profile may be wrong or private
+	chrome.storage.local.get(["errorStage"], function (result) {
+		var empty = result.errorStage === "empty_shelves";
+		var blocked = result.errorStage === "goodreads_blocked";
+		document.getElementById("goodreads_fail_title").textContent =
+			empty ? "No books found on your Goodreads shelf." : "Unable to access your Goodreads books.";
+		document.getElementById("goodreads_fail_empty").classList.toggle("d-none", !empty);
+		document.getElementById("goodreads_fail_blocked").classList.toggle("d-none", !blocked);
+		document.getElementById("goodreads_fail_profile").classList.toggle("d-none", empty || blocked);
+	});
 	document.getElementById("overdrive_fail").classList.add("d-none");
 	document.getElementById("goodreadsID").closest(".input-group").classList.add("has-error");
 
@@ -1725,72 +1824,140 @@ function renderSearchResults(query, allBooks, liveBooks) {
 }
 
 /**
- * Fetch shelves for a Goodreads user and render the shelf picker.
- *
- * @param {string} goodreadsID  Numeric Goodreads user ID
+ * @type {string[]} Shelves every Goodreads account has
  */
-function loadShelvesForUser(goodreadsID) {
-	var picker = document.getElementById("shelf_picker");
-	var loading = document.getElementById("shelf_loading");
-	var errorEl = document.getElementById("shelf_error");
-	var listEl = document.getElementById("shelf_list");
+var DEFAULT_SHELVES = ["to-read", "currently-reading", "read"];
 
-	picker.classList.remove("d-none");
-	loading.classList.remove("d-none");
-	loading.querySelector("small").textContent = "Scanning books (0+)";
-	errorEl.classList.add("d-none");
-	listEl.innerHTML = "";
-
-	var emptyEl = document.getElementById("shelf_empty");
-
-	chrome.runtime.sendMessage(
-		{ msg: "fetchShelves", goodreadsID: goodreadsID },
-		function (response) {
-			loading.classList.add("d-none");
-			if (response && response.shelves) {
-				if (response.shelves.length > 0) {
-					// Goodreads is reachable — clear any previous error (UI and storage)
-					document.getElementById("goodreads_fail").classList.add("d-none");
-					document.getElementById("goodreadsID").closest(".input-group").classList.remove("has-error");
-					chrome.storage.local.get(["error"], function (r) {
-						if (r.error === "Goodreads") {
-							chrome.storage.local.set({ error: "None" });
-						}
-					});
-
-					// Save available shelves and counts
-					chrome.storage.local.set({ availableShelves: response.shelves, shelfCounts: response.counts || {} });
-					// Load previously selected shelves (default to just "to-read")
-					chrome.storage.local.get(["selectedShelves"], function (result) {
-						var selected = result.selectedShelves || ["to-read"];
-						renderShelfPicker(response.shelves, selected, response.counts || {});
-					});
-					emptyEl.classList.add("d-none");
-				} else {
-					// Shelves fetched successfully but none found
-					emptyEl.classList.remove("d-none");
-				}
-			} else {
-				errorEl.textContent = "Could not load shelves.";
-				errorEl.classList.remove("d-none");
-				// Also trigger the main Goodreads error banner
-				document.getElementById("goodreads_fail").classList.remove("d-none");
-				document.getElementById("goodreadsID").closest(".input-group").classList.add("has-error");
-			}
-		}
-	);
+/**
+ * Show the shelf picker from what's saved: the standard shelves, plus any
+ * read from the user's profile page or added by name.
+ *
+ * @param {boolean} [profileChanged]  Forget the previous profile's shelves first
+ */
+function showShelves(profileChanged) {
+	if (profileChanged) {
+		chrome.storage.local.remove(["availableShelves", "shelfCounts", "shelvesReadAt"], function () { showShelves(); });
+		return;
+	}
+	chrome.storage.local.get(["availableShelves", "selectedShelves", "shelfCounts"], function (result) {
+		renderShelfPicker(result.availableShelves || [], result.selectedShelves || ["to-read"], result.shelfCounts || {});
+	});
 }
 
 /**
- * Re-render the shelf picker from already-fetched data in storage, applying
- * the current Pro gating. Used when Pro status changes while the popup is open
- * so shelves unlock/lock live without needing a re-fetch or a popup reopen.
+ * Show a short message in the shelf picker, or hide it.
+ *
+ * @param {string} id         "shelf_status" (the list) or "add_shelf_status"
+ * @param {string} [text]
+ * @param {boolean} [isError]
  */
-function refreshShelfPickerFromStorage() {
-	chrome.storage.local.get(["availableShelves", "selectedShelves", "shelfCounts"], function (result) {
-		if (result.availableShelves && result.availableShelves.length > 0) {
-			renderShelfPicker(result.availableShelves, result.selectedShelves || ["to-read"], result.shelfCounts || {});
+function setShelfStatus(id, text, isError) {
+	var el = document.getElementById(id);
+	el.textContent = text || "";
+	el.classList.toggle("d-none", !text);
+	el.classList.toggle("text-danger", !!isError);
+	if (text) el.scrollIntoView({ block: "nearest" });
+}
+
+/**
+ * Load all of a user's shelves by opening their Goodreads profile in a
+ * background tab for a moment (see loadShelvesFromProfile in background.js).
+ *
+ * @param {string} goodreadsID  Numeric Goodreads user ID
+ */
+function loadShelvesFromProfile(goodreadsID) {
+	var refreshBtn = document.getElementById("refresh_shelves");
+	var icon = refreshBtn.querySelector("i");
+	if (refreshBtn.disabled) return;
+
+	refreshBtn.disabled = true;
+	shelfLoadFailed = false;
+	showAddShelf();
+	icon.classList.add("fa-spin");
+	setShelfStatus("shelf_status");
+	chrome.runtime.sendMessage({ msg: "loadShelves", goodreadsID: goodreadsID }, function (response) {
+		refreshBtn.disabled = false;
+		icon.classList.remove("fa-spin");
+		shelfLoadFailed = !!chrome.runtime.lastError || !response || !response.loaded;
+		showAddShelf();
+		if (!shelfLoadFailed) {
+			setShelfStatus("shelf_status");
+			return;
 		}
+		// Opening the profile normally also loads the shelves
+		setShelfStatus("shelf_status", "Sorry, we weren't able to fetch your Goodreads shelves. Please make sure you're logged in on this browser. ", true);
+		var link = document.createElement("a");
+		link.href = "https://www.goodreads.com/user/show/" + encodeURIComponent(goodreadsID);
+		link.target = "_blank";
+		link.className = "text-danger";
+		link.title = "Open your Goodreads profile";
+		link.setAttribute("aria-label", link.title);
+		link.innerHTML = '<i class="fa fa-external-link" aria-hidden="true"></i>';
+		document.getElementById("shelf_status").appendChild(link);
+	});
+}
+
+/**
+ * @type {boolean} Whether the last try at loading the user's shelves failed
+ */
+var shelfLoadFailed = false;
+
+/**
+ * Offer "+ Add Shelf" only when loading the shelves failed, and only to Pro
+ * users: free users can see their other shelves, but not scan them.
+ */
+function showAddShelf() {
+	document.getElementById("add_shelf_row").classList.toggle("d-none", !shelfLoadFailed || !currentIsPro);
+}
+
+/**
+ * Swap the "+ Add Shelf" button for its input, or back.
+ *
+ * @param {boolean} open
+ */
+function toggleAddShelfForm(open) {
+	setShelfStatus("add_shelf_status");
+	document.getElementById("add_shelf_open").classList.toggle("d-none", open);
+	document.getElementById("add_shelf_form").classList.toggle("d-none", !open);
+}
+
+/**
+ * Add a shelf by the name typed under the shelf list, once Goodreads
+ * confirms there are books on it.
+ */
+function addShelfByName() {
+	var input = document.getElementById("add_shelf_input");
+	var btn = document.getElementById("add_shelf_btn");
+	var goodreadsID = parseGoodreadsID(document.getElementById("goodreadsID").value);
+	// Goodreads shelf names are lowercase, with dashes for spaces
+	var name = input.value.trim().toLowerCase().replace(/\s+/g, "-");
+	if (!name || !goodreadsID || btn.disabled) return;
+
+	btn.disabled = true;
+	setShelfStatus("add_shelf_status", "Looking for \"" + name + "\"...");
+	chrome.runtime.sendMessage({ msg: "checkShelf", goodreadsID: goodreadsID, shelf: name }, function (response) {
+		btn.disabled = false;
+		if (chrome.runtime.lastError || !response || response.found === null) {
+			setShelfStatus("add_shelf_status", "Couldn't reach Goodreads. Try again in a few minutes.", true);
+			return;
+		}
+		if (!response.found) {
+			setShelfStatus("add_shelf_status", "No books found on \"" + name + "\". Check the shelf's name on Goodreads.", true);
+			return;
+		}
+		chrome.storage.local.get(["availableShelves", "selectedShelves"], function (result) {
+			var available = new Set(result.availableShelves || []).add(name);
+			var selected = new Set(result.selectedShelves || ["to-read"]).add(name);
+			chrome.storage.local.set({
+				availableShelves: Array.from(available),
+				selectedShelves: Array.from(selected),
+			}, function () {
+				input.value = "";
+				toggleAddShelfForm(false);
+				trackSettingChange("shelves");
+				showShelves();
+			});
+		});
 	});
 }
 
@@ -1810,8 +1977,11 @@ function renderShelfPicker(shelves, selected, counts) {
 
 	var selectedSet = new Set(selected);
 
+	// Always list the standard shelves, and any already chosen
+	shelves = Array.from(new Set(DEFAULT_SHELVES.concat(shelves, selected)));
+
 	// Sort so to-read is always first
-	shelves = shelves.slice().sort(function (a, b) {
+	shelves.sort(function (a, b) {
 		if (a === "to-read") return -1;
 		if (b === "to-read") return 1;
 		return a.localeCompare(b);
@@ -1896,6 +2066,7 @@ function onShelfToggleChange() {
  * @param {boolean} isPro  Whether the user has paid for Pro
  */
 function applyShelfProGating(isPro) {
+	showAddShelf();
 	var items = document.querySelectorAll("#shelf_list .shelf-toggle-item");
 	items.forEach(function (item) {
 		var cb = item.querySelector('input[type="checkbox"]');

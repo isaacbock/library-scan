@@ -21,4 +21,21 @@
 	if (id) {
 		chrome.storage.local.set({ detectedGoodreadsID: id });
 	}
+
+	// On the profile page of the account being scanned, save its shelves for
+	// the shelf picker. shelvesReadAt always changes, so listeners hear about
+	// it even when the shelves are the same. (An author's /user/show/ page
+	// redirects to /author/show/.)
+	if (/^\/(user|author)\/show\//.test(location.pathname)) {
+		chrome.storage.local.get(["goodreadsID"], function (saved) {
+			if (!saved.goodreadsID) return;
+			var found = Goodreads.parseProfileShelves(document.documentElement.outerHTML, saved.goodreadsID);
+			if (found.shelves.length === 0) return;
+			chrome.storage.local.set({
+				availableShelves: found.shelves,
+				shelfCounts: found.counts,
+				shelvesReadAt: Date.now(),
+			});
+		});
+	}
 })();

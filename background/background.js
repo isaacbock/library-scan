@@ -2,6 +2,8 @@
 importScripts('../ExtPay.js');
 importScripts('api_keys.js');
 importScripts('../analytics.js');
+importScripts('../status.js');
+importScripts('goodreads.js');
 const extpay = ExtPay('library-scan');
 extpay.startBackground();
 
@@ -196,14 +198,10 @@ const STALE_SCAN_MS = 10 * 60 * 1000;
 const PRO_RECHECK_MS = 6 * 60 * 60 * 1000;
 
 /**
- * @type {number} Maximum RSS pages for free users (100 books per page)
+ * @type {number} Books read from the to-read shelf for free users (Pro reads
+ * every book on every selected shelf)
  */
-const FREE_MAX_RSS_PAGES = 1;
-
-/**
- * @type {number} Maximum RSS pages for Pro users (effectively unlimited)
- */
-const PRO_MAX_RSS_PAGES = 100;
+const FREE_MAX_BOOKS = 100;
 
 /**
  * @type {number} Wait before retrying an OverDrive search that hit a brief
@@ -313,27 +311,88 @@ let isScanningLocal = false;
  */
 let currentScanMeta = null;
 
+/** Drop the scan in progress, if any. */
+function stopScan() {
+	if (currentScanMeta) Analytics.trackScanCancelled(currentScanMeta);
+	currentScanId++;
+	isScanningLocal = false;
+	chrome.storage.session.set({ currently_scanning: false });
+	clearInterval(carousel_message_timer);
+}
+
+/**
+ * Clear a failed scan and its back-off (which can reach a week), so Pro
+ * auto-scans try again now. For when what broke them has likely been fixed:
+ * after an update, or when a shutdown ends.
+ */
+function forgetScanErrors() {
+	chrome.storage.local.get(["error"], function (result) {
+		if (!result.error || result.error === "None") {
+			getElapsedTime();
+			return;
+		}
+		chrome.storage.local.set({
+			error: "None",
+			errorStage: null,
+			errorTimeout: 0,
+			consecutiveScanFailures: 0,
+			LastRun: new Date(Date.now() - (refreshWait + 1) * 60000).toJSON(),
+		}, getElapsedTime);
+	});
+}
+
+// First run of a new version: it may fix what broke earlier scans. (Compares
+// versions itself rather than rely on onInstalled, and waits a moment so the
+// update event can still report the last error.)
+setTimeout(function () {
+	const version = chrome.runtime.getManifest().version;
+	chrome.storage.local.get(["lastRunVersion"], function (result) {
+		if (result.lastRunVersion === version) return;
+		chrome.storage.local.set({ lastRunVersion: version }, forgetScanErrors);
+	});
+}, 2000);
+
+// A shutdown message was switched on or off (see status.js)
+chrome.storage.onChanged.addListener(function (changes, area) {
+	if (area !== "local" || !changes.statusMessage) return;
+	const wasShutDown = !!(changes.statusMessage.oldValue && changes.statusMessage.oldValue.shutdown);
+	StatusMessage.get().then(function (status) {
+		if (status.shutdown) {
+			if (isScanningLocal) stopScan();
+			chrome.action.setBadgeText({ text: "" });
+		} else if (wasShutDown) {
+			// Working again
+			forgetScanErrors();
+		}
+	});
+});
+
 // Receive messages from popup.js (front-end) and respond with data
 chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
 	if (request.msg === "goodreads") {
 		if (!isScanningLocal) {
 			refresh(request.goodreadsID, request.overdriveURLs, request.shelves, "manual", request.sessionId, request.trigger);
 		}
-	} else if (request.msg === "fetchShelves") {
-		fetchShelves(request.goodreadsID).then(function (result) {
-			sendResponse({ shelves: result.shelves, counts: result.counts });
+	} else if (request.msg === "loadShelves") {
+		loadShelvesFromProfile(request.goodreadsID).then(function (loaded) {
+			sendResponse({ loaded: loaded });
 		}).catch(function () {
-			sendResponse({ shelves: null });
+			sendResponse({ loaded: false });
 		});
 		return true; // keep message channel open for async sendResponse
+	} else if (request.msg === "checkShelf") {
+		// A shelf that doesn't exist comes back empty, so one book is enough
+		// to know it's there
+		Goodreads.fetchShelfBooks(request.goodreadsID, request.shelf, { limit: 1 }).then(function (result) {
+			sendResponse({ found: result.books.length > 0 });
+		}).catch(function () {
+			sendResponse({ found: null });
+		});
+		return true;
 	} else if (request.msg === "elapsedTime") {
 		getElapsedTime();
 	} else if (request.msg === "cancelScan") {
-		if (currentScanMeta) Analytics.trackScanCancelled(currentScanMeta);
-		currentScanId++;
-		isScanningLocal = false;
-		chrome.storage.session.set({ currently_scanning: false });
-		clearInterval(carousel_message_timer);
+		stopScan();
 		// Restore badge from stored count
 		chrome.storage.local.get(["error", "count"], function (result) {
 			if (result.error === "None" && result.count) {
@@ -467,61 +526,36 @@ function formatElapsedTime(minutes) {
 }
 
 /**
- * Fetch the list of shelves for a Goodreads user by scraping their review list page.
+ * Load a user's shelf names and counts by opening their Goodreads profile in
+ * a background tab. goodreads-detect.js saves the shelves from the page, and
+ * the tab is closed again. Only for when the user asks for it: Goodreads
+ * doesn't answer background requests for this page.
  *
  * @param {string} goodreadsID  Numeric Goodreads user ID
- * @returns {Promise<Object>} { shelves: string[], counts: Object<string, number> }
+ * @returns {Promise<boolean>}  Whether the shelves were saved
  */
-async function fetchShelves(goodreadsID) {
-	console.log("Fetching shelves via RSS for user: " + goodreadsID);
-	const shelfCounts = {};
-	const shelfRegex = /<user_shelves>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/user_shelves>/g;
-	let totalScanned = 0;
-	let prevFirstGuid = null;
-
-	for (let page = 1; page <= PRO_MAX_RSS_PAGES; page++) {
-		const rssURL =
-			"https://www.goodreads.com/review/list_rss/" +
-			goodreadsID +
-			"?shelf=%23ALL%23&page=" + page;
-
-		const response = await fetchWithTimeout(rssURL, {}, 15000);
-		const xml = await response.text();
-
-		// Count items to know when we've reached the last page
-		const itemCount = (xml.match(/<item>/g) || []).length;
-		if (itemCount === 0) break;
-
-		// Guard against a feed that ignores &page= and repeats itself
-		const firstGuid = (xml.match(/<guid>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/guid>/) || [])[1];
-		if (firstGuid && firstGuid === prevFirstGuid) break;
-		prevFirstGuid = firstGuid;
-
-		totalScanned += itemCount;
-		// Send progress to popup
-		chrome.runtime.sendMessage({ msg: "shelfScanProgress", count: totalScanned }).catch(() => {});
-
-		let match;
-		while ((match = shelfRegex.exec(xml)) !== null) {
-			const value = match[1].trim();
-			if (value) {
-				// A book can be on multiple shelves (comma-separated)
-				value.split(",").forEach(function (s) {
-					var name = s.trim();
-					if (name) {
-						shelfCounts[name] = (shelfCounts[name] || 0) + 1;
-					}
-				});
-			} else {
-				// Empty <user_shelves> means the book is on the default "read" shelf
-				shelfCounts["read"] = (shelfCounts["read"] || 0) + 1;
-			}
-		}
+async function loadShelvesFromProfile(goodreadsID) {
+	let onChanged;
+	let timer;
+	const saved = new Promise(function (resolve) {
+		onChanged = function (changes, area) {
+			if (area === "local" && changes.shelvesReadAt && changes.shelvesReadAt.newValue) resolve(true);
+		};
+		chrome.storage.onChanged.addListener(onChanged);
+		timer = setTimeout(function () { resolve(false); }, 20000);
+	});
+	let tab;
+	try {
+		tab = await chrome.tabs.create({
+			url: "https://www.goodreads.com/user/show/" + encodeURIComponent(goodreadsID),
+			active: false,
+		});
+		return await saved;
+	} finally {
+		clearTimeout(timer);
+		chrome.storage.onChanged.removeListener(onChanged);
+		if (tab) chrome.tabs.remove(tab.id).catch(() => {});
 	}
-
-	var shelves = Object.keys(shelfCounts);
-	console.log("Found shelves: " + shelves.join(", "));
-	return { shelves: shelves, counts: shelfCounts };
 }
 
 /**
@@ -535,11 +569,17 @@ async function fetchShelves(goodreadsID) {
  * @param {string}   [trigger]    What started it: setup, refresh_button, settings,
  *                                retry, no_results (popup opened with no results) or auto
  */
-function refresh(goodreadsID, overdriveURLs, shelves, source, sessionId, trigger) {
+async function refresh(goodreadsID, overdriveURLs, shelves, source, sessionId, trigger) {
+	// No scans while the extension is shut down (see status.js). Auto-scans
+	// come back here every minute until one runs, so they ask hourly.
+	let status = await StatusMessage.get();
+	const checkedRecently = Date.now() - status.checkedAt < 60 * 60 * 1000;
+	if (!(status.shutdown && source === "auto" && checkedRecently)) status = await StatusMessage.refresh();
+	if (status.shutdown) return;
+
 	// Single guard point: never start a scan while one is already running.
-	// (The manual message handler also checks this, but auto-refresh calls
-	// refresh() directly, and the async Goodreads reachability check below
-	// leaves a window where the 1-minute alarm could otherwise double-fire.)
+	// (Nothing below waits before the lock is taken, so the 1-minute alarm
+	// can't double-fire.)
 	if (isScanningLocal) return;
 
 	// Offline: nothing to scan. Auto-scans try again on the next 1-minute
@@ -576,33 +616,9 @@ function refresh(goodreadsID, overdriveURLs, shelves, source, sessionId, trigger
 	chrome.action.setBadgeTextColor({ color: [255, 255, 255, 255] });
 	chrome.action.setBadgeText({ text: "1%" });
 
-	fetchWithTimeout("https://www.goodreads.com/", {
-		method: "GET",
-		headers: {
-			"Content-Type": "text/xml",
-		},
-	}, 15000)
-		.then((response) => {
-			if (myScanId !== currentScanId) return;
-			queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, source, scanMeta);
-		})
-		.catch(function (err) {
-			if (myScanId !== currentScanId) return;
-			console.log("Could not connect to Goodreads.", err);
-			isScanningLocal = false;
-			chrome.storage.session.set({ currently_scanning: false });
-			// Back off like any failed scan. This used to retry every minute
-			// and leave the badge stuck at "1%".
-			recordScanError("Goodreads").then(function (failures) {
-				Analytics.trackScanFailed(scanMeta, "goodreads_unreachable", {
-					error_message: err.message,
-					http_status: err.status,
-					timed_out: !!err.timedOut,
-					consecutive_failures: failures,
-				});
-			});
-			chrome.runtime.sendMessage({ msg: "GoodreadsError" }).catch(() => {});
-		});
+	// No reachability check first: the Goodreads homepage can be blocked while
+	// shelves still load, and reading the first shelf shows the same problems
+	queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, source, scanMeta);
 }
 
 /**
@@ -612,9 +628,10 @@ function refresh(goodreadsID, overdriveURLs, shelves, source, sessionId, trigger
  * browser doesn't reset the back-off.
  *
  * @param {string} errorSource  "Goodreads" or "OverDrive"
+ * @param {string} [stage]      What failed (see Analytics.trackScanFailed)
  * @returns {Promise<number>} Failed scans in a row, including this one
  */
-function recordScanError(errorSource) {
+function recordScanError(errorSource, stage) {
 	updateBadgeError();
 	return new Promise(function (resolve) {
 		chrome.storage.local.get(["errorTimeout", "consecutiveScanFailures"], function (result) {
@@ -631,6 +648,7 @@ function recordScanError(errorSource) {
 			chrome.storage.local.set({
 				error: errorSource,
 				count: 0,
+				errorStage: stage || null,
 				errorTimeout: errorTimeout,
 				consecutiveScanFailures: failures,
 				LastRun: last_run_time.toJSON(),
@@ -642,7 +660,8 @@ function recordScanError(errorSource) {
 }
 
 /**
- * Query Goodreads for shelf titles via public RSS feed (up to 500 books per shelf, 100 per page).
+ * Read the books on the selected Goodreads shelves (see goodreads.js): every
+ * book for Pro, the newest 100 on the to-read shelf for free users.
  * Iterates through each selected shelf sequentially to avoid rate limiting.
  *
  * @param {number}   goodreadsID   User ID number of user's Goodreads account
@@ -671,7 +690,6 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 		});
 		isPro = !!proResult.isPro;
 	}
-	const MAX_RSS_PAGES = isPro ? PRO_MAX_RSS_PAGES : FREE_MAX_RSS_PAGES;
 	scanMeta.isPro = isPro;
 
 	// Resolve shelves: use provided list, or fall back to storage, or default to ["to-read"]
@@ -722,97 +740,49 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 	try {
 		let ToRead = [];
 		const seenTitles = new Set();
-		// Free scans read one feed page; a full page means more books were left out
+		// Free scans read the newest 100 books; more on the shelf were left out
 		let truncatedByFreeLimit = false;
-		// Pages with fewer than 100 books that still had more pages after them
-		let shortPagesMidShelf = 0;
+		let goodreadsRequests = 0;
+		// Shelves Goodreads stopped sharing partway
+		let incompleteShelves = 0;
+
+		// Shelf counts from when the user's profile page was last open, if
+		// ever: they help tell when a shelf is complete
+		const storedCounts = await new Promise(function (resolve) {
+			chrome.storage.local.get(["shelfCounts"], function (r) { resolve(r.shelfCounts || {}); });
+		});
+
+		// Books are added once each, across shelves and across editions with
+		// the same title and author, so the count shown while reading is the
+		// number then looked up at the library
+		const addBooks = function (books) {
+			books.forEach(function (book) {
+				const key = book.title.toLowerCase() + "|||" + book.author.toLowerCase();
+				if (!seenTitles.has(key)) {
+					seenTitles.add(key);
+					ToRead.push(book);
+				}
+			});
+			chrome.runtime.sendMessage({ msg: "GoodreadsProgress", count: ToRead.length }).catch(() => {});
+		};
 
 		// Iterate through each shelf sequentially to avoid rate limiting
 		for (let s = 0; s < shelves.length && myScanId === currentScanId; s++) {
 			const shelfName = shelves[s];
 			console.log("Fetching shelf: " + shelfName);
-			let prevPageShort = false;
-			let prevFirstGuid = null;
 
-			// Fetch up to MAX_RSS_PAGES pages (100 books per page) from Goodreads RSS feed
-			for (let page = 1; page <= MAX_RSS_PAGES && myScanId === currentScanId; page++) {
-				const rssURL =
-					"https://www.goodreads.com/review/list_rss/" +
-					goodreadsID +
-					"?shelf=" + encodeURIComponent(shelfName) +
-					"&page=" + page;
-
-				const response = await fetchWithTimeout(rssURL);
-				const xmlString = await response.text();
-
-				// A private or missing profile, or a block page, comes back as
-				// a web page rather than a feed
-				if (xmlString.indexOf("<rss") === -1) {
-					const notFeedErr = new Error("Goodreads returned a web page instead of a shelf feed");
-					notFeedErr.stage = "goodreads_not_feed";
-					throw notFeedErr;
-				}
-
-				// Parse RSS XML items using regex (DOMParser not available in service workers)
-				const itemRegex = /<item>([\s\S]*?)<\/item>/g;
-				const titleRegex = /<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/;
-				const authorRegex = /<author_name>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/author_name>/;
-				let itemMatch;
-				let itemCount = 0;
-				let parsedCount = 0;
-
-				while ((itemMatch = itemRegex.exec(xmlString)) !== null) {
-					itemCount++;
-					const itemXml = itemMatch[1];
-					const titleMatch = itemXml.match(titleRegex);
-					const authorMatch = itemXml.match(authorRegex);
-					const title = titleMatch ? titleMatch[1].trim() : null;
-					const author = authorMatch ? authorMatch[1].trim() : null;
-					if (title && author) {
-						parsedCount++;
-						// Deduplicate across shelves by title+author
-						const key = title.toLowerCase() + "|||" + author.toLowerCase();
-						if (!seenTitles.has(key)) {
-							seenTitles.add(key);
-							ToRead.push({ title, author });
-						}
-					}
-				}
-
-				// If no items on this page, we've reached the end of this shelf
-				if (itemCount === 0) {
-					break;
-				}
-
-				// Books listed but none readable: Goodreads changed its feed format
-				if (parsedCount === 0) {
-					const formatErr = new Error("Goodreads shelf feed items have no readable title/author");
-					formatErr.name = "GoodreadsFeedFormatError";
-					formatErr.stage = "goodreads_format";
-					throw formatErr;
-				}
-
-				if (!isPro && page === MAX_RSS_PAGES && itemCount >= 100) {
-					truncatedByFreeLimit = true;
-				}
-
-				console.log("Goodreads RSS shelf=" + shelfName + " page " + page + ": " + itemCount + " books");
-
-				// Only an empty page marks the end. Goodreads sometimes leaves a
-				// book out of a page (99 instead of 100) even when more pages
-				// follow; count those so analytics shows how often it happens.
-				if (prevPageShort) {
-					shortPagesMidShelf++;
-				}
-				prevPageShort = itemCount < 100;
-
-				// Guard against a feed that ignores &page= and repeats itself
-				const firstGuid = (xmlString.match(/<guid>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/guid>/) || [])[1];
-				if (firstGuid && firstGuid === prevFirstGuid) {
-					break;
-				}
-				prevFirstGuid = firstGuid;
-			}
+			const shelf = await Goodreads.fetchShelfBooks(goodreadsID, shelfName, {
+				lastCount: storedCounts[shelfName],
+				limit: isPro ? undefined : FREE_MAX_BOOKS,
+				cancelled: function () { return myScanId !== currentScanId; },
+				onBooks: function (books) {
+					if (myScanId === currentScanId) addBooks(books);
+				},
+			});
+			goodreadsRequests += shelf.requests;
+			if (shelf.limited) truncatedByFreeLimit = true;
+			if (shelf.interrupted) incompleteShelves++;
+			console.log("Goodreads shelf=" + shelfName + ": " + shelf.books.length + " books in " + shelf.requests + " requests");
 		}
 
 		if (myScanId !== currentScanId) {
@@ -827,7 +797,8 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 
 		scanMeta.booksChecked = ToRead.length;
 		scanMeta.truncatedByFreeLimit = truncatedByFreeLimit;
-		scanMeta.shortPagesMidShelf = shortPagesMidShelf;
+		scanMeta.goodreadsRequests = goodreadsRequests;
+		scanMeta.incompleteShelves = incompleteShelves;
 		scanMeta.shelfCount = shelves.length;
 
 		if (ToRead.length === 0) {
@@ -837,7 +808,7 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 		}
 
 		// Query OverDrive for these titles
-		queryOverdrive(ToRead, overdriveURLs, myScanId, goodreadsID, scanMeta);
+		queryOverdrive(ToRead, overdriveURLs, myScanId, scanMeta);
 
 		// Send initial progress to popup
 		chrome.runtime.sendMessage({
@@ -862,22 +833,28 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
 		clearInterval(carousel_message_timer);
 		// empty_shelves is a setup problem (read fine, nothing on the shelf);
 		// the other stages mean the shelves couldn't be read
-		const stage = err.stage || (err.emptyShelves ? "empty_shelves" : "goodreads_error");
-		recordScanError("Goodreads").then(function (failures) {
+		const noResponse = !err.status && (err.timedOut || err.requestFailed);
+		const stage = err.stage || (err.emptyShelves ? "empty_shelves" : noResponse ? "goodreads_unreachable" : "goodreads_error");
+		recordScanError("Goodreads", stage).then(function (failures) {
 			Analytics.trackScanFailed(scanMeta, stage, {
 				error_message: err.message,
 				http_status: err.status,
 				timed_out: !!err.timedOut,
 				consecutive_failures: failures,
 			});
+			// Sent once the error is saved, so the popup can read what failed
+			chrome.runtime.sendMessage({ msg: "GoodreadsError" }).catch(() => {});
 		});
-		// A feed format change would break every scan at once, so it also
-		// goes to Error Tracking, which alerts on new or spiking issues
-		if (stage === "goodreads_format") {
-			Analytics.trackError("scan", err, { handled: true });
+		// Problems on Goodreads' side that would break every scan at once also
+		// go to Error Tracking, which alerts on new or spiking issues: a page
+		// format change, the browser check, or a page that's gone (4xx)
+		const goodreadsChanged = stage === "goodreads_format" || stage === "goodreads_blocked" ||
+			(stage === "goodreads_error" && err.status >= 400 && err.status < 500);
+		if (goodreadsChanged) {
+			if (stage === "goodreads_blocked") err.name = "GoodreadsBlockedError";
+			if (stage === "goodreads_error") err.name = "GoodreadsRequestError";
+			Analytics.trackError("scan", err, { handled: true, properties: { stage: stage, http_status: err.status } });
 		}
-
-		chrome.runtime.sendMessage({ msg: "GoodreadsError" }).catch(() => {});
 	}
 }
 
@@ -892,24 +869,9 @@ async function queryGoodreads(goodreadsID, overdriveURLs, shelves, myScanId, sou
  * @param {number}      myScanId            Scan generation ID — bail if it no longer matches currentScanId
  * @param {{id: string, startedAt: number}} scanMeta  Analytics scan metadata
  */
-async function queryOverdrive(ToRead, overdriveURLs, myScanId, goodreadsID, scanMeta) {
+async function queryOverdrive(ToRead, overdriveURLs, myScanId, scanMeta) {
 	console.log("Query OverDrive (" + overdriveURLs.length + " libraries).");
 
-	// Refresh shelf counts in the background while OverDrive scan runs,
-	// so the settings page stays up-to-date without a manual "Refresh shelves".
-	if (goodreadsID) {
-		chrome.storage.session.set({ shelf_refresh_in_progress: true });
-		fetchShelves(goodreadsID).then(function (result) {
-			if (result && result.shelves && result.shelves.length > 0) {
-				chrome.storage.local.set({ availableShelves: result.shelves, shelfCounts: result.counts || {} });
-				chrome.runtime.sendMessage({ msg: "shelfScanComplete", shelves: result.shelves, counts: result.counts || {} }).catch(() => {});
-			}
-		}).catch(function (err) {
-			console.log("Background shelf refresh failed (non-fatal):", err);
-		}).finally(function () {
-			chrome.storage.session.set({ shelf_refresh_in_progress: false });
-		});
-	}
 	chrome.storage.session.set({ currently_scanning: true });
 	let available_count = 0;
 	let unavailable_count = 0;
@@ -1244,7 +1206,8 @@ async function queryOverdrive(ToRead, overdriveURLs, myScanId, goodreadsID, scan
 				failed_domains: failedLibraries.map(hostOf),
 				duration_ms: Date.now() - scanMeta.startedAt,
 				truncated_by_free_limit: !!scanMeta.truncatedByFreeLimit,
-				goodreads_short_pages: scanMeta.shortPagesMidShelf || 0,
+				goodreads_requests: scanMeta.goodreadsRequests || 0,
+				goodreads_incomplete_shelves: scanMeta.incompleteShelves || 0,
 				books_skipped: skippedBooks,
 				is_first_scan: !prev.BookAvailability,
 			});
@@ -1406,8 +1369,25 @@ async function fetchWithTimeout(uri, options = {}, time = 60000) {
 		}
 		const wrapped = new Error(error.message);
 		if (error.status) wrapped.status = error.status;
+		else wrapped.requestFailed = true; // no response at all
 		throw wrapped;
 	}
+}
+
+/**
+ * Set the badge on the extension icon, or clear it while the extension is
+ * shut down (see status.js).
+ *
+ * @param {string} text
+ * @param {number[]} color  Background, as RGBA
+ */
+function setBadge(text, color) {
+	StatusMessage.get().then(function (status) {
+		if (status.shutdown) text = "";
+		chrome.action.setBadgeBackgroundColor({ color: color });
+		chrome.action.setBadgeTextColor({ color: [255, 255, 255, 255] });
+		chrome.action.setBadgeText({ text: text });
+	});
 }
 
 /**
@@ -1416,20 +1396,12 @@ async function fetchWithTimeout(uri, options = {}, time = 60000) {
  * @param {number} count Number of books currently available
  */
 function updateBadgeCount(count) {
-	chrome.action.setBadgeBackgroundColor({ color: [0, 123, 255, 255] });
-	chrome.action.setBadgeTextColor({ color: [255, 255, 255, 255] });
-	if (count != 0) {
-		chrome.action.setBadgeText({ text: count.toString() });
-	} else {
-		chrome.action.setBadgeText({ text: "" });
-	}
+	setBadge(count != 0 ? count.toString() : "", [0, 123, 255, 255]);
 }
 
 /**
  * Show a red error badge on the extension icon
  */
 function updateBadgeError() {
-	chrome.action.setBadgeBackgroundColor({ color: [220, 53, 69, 255] });
-	chrome.action.setBadgeTextColor({ color: [255, 255, 255, 255] });
-	chrome.action.setBadgeText({ text: "!" });
+	setBadge("!", [220, 53, 69, 255]);
 }

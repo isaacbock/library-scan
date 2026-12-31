@@ -453,6 +453,8 @@ var Analytics = (function () {
 	 *                       available_count, hold_count, new_available_count,
 	 *                       library_count, failed_library_count, library_domains,
 	 *                       failed_domains, duration_ms, truncated_by_free_limit,
+	 *                       goodreads_requests, goodreads_incomplete_shelves
+	 *                       (shelves Goodreads stopped sharing partway),
 	 *                       is_first_scan }
 	 */
 	function trackScanCompleted(scan, props) {
@@ -462,10 +464,11 @@ var Analytics = (function () {
 	/**
 	 * The whole scan failed. Stages:
 	 *   goodreads_unreachable  goodreads.com didn't respond
-	 *   goodreads_error        the shelf feed request failed (http_status / timed_out)
-	 *   goodreads_not_feed     got a web page instead of a feed (private profile,
-	 *                          bad ID, or a block page)
-	 *   goodreads_format       feed items couldn't be read — Goodreads changed its feed
+	 *   goodreads_error        a shelf request failed (http_status / timed_out)
+	 *   goodreads_blocked      Goodreads answered with its browser check
+	 *   goodreads_private      private or missing profile (bad ID)
+	 *   goodreads_format       shelf books couldn't be read — Goodreads changed
+	 *                          its shelf widget
 	 *   empty_shelves          read fine, but the selected shelves are empty
 	 *   overdrive              every library failed (see library_scan_failed)
 	 *
@@ -641,8 +644,41 @@ var Analytics = (function () {
 		});
 	}
 
+	/**
+	 * Payloads of feature flags, from PostHog's flags endpoint. A plain
+	 * request, so the background can use it too, and never a cached answer.
+	 *
+	 * @param {string[]} keys
+	 * @returns {Promise<Object<string, string|null>>}  null for each flag that's
+	 *                     off; rejects if PostHog can't be reached
+	 */
+	function fetchFlagPayloads(keys) {
+		var payloads = {};
+		keys.forEach(function (key) { payloads[key] = null; });
+		if (!enabled()) return Promise.resolve(payloads);
+		return getIdentity().then(function (ident) {
+			return fetch(apiHost() + '/flags/?v=2', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ api_key: POSTHOG_TOKEN, distinct_id: ident.id, flag_keys_to_evaluate: keys }),
+				signal: AbortSignal.timeout(5000)
+			});
+		}).then(function (res) {
+			if (!res.ok) throw new Error('PostHog flags: ' + res.status);
+			return res.json();
+		}).then(function (data) {
+			if (!data || !data.flags || data.errorsWhileComputingFlags) throw new Error('PostHog flags unavailable');
+			keys.forEach(function (key) {
+				var flag = data.flags[key];
+				if (flag && flag.enabled && flag.metadata && flag.metadata.payload) payloads[key] = flag.metadata.payload;
+			});
+			return payloads;
+		});
+	}
+
 	return {
 		initPopup: initPopup,
+		fetchFlagPayloads: fetchFlagPayloads,
 		linkPaidUser: linkPaidUser,
 		setUserProperties: setUserProperties,
 		getSessionId: getSessionId,

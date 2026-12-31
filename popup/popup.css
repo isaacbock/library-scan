@@ -631,3 +631,55 @@ input:checked + .slider:before {
 .cancel-scan-btn:hover {
 	color: #212529;
 }
+
+/* Messages switched on from PostHog (see status.js) */
+.status-banner {
+	padding: 10px 16px;
+	background-color: #eef5ff;
+	border-bottom: 1px solid #cfe2ff;
+	color: #084298;
+	font-size: 0.8rem;
+	line-height: 1.35;
+}
+.status-banner a {
+	color: inherit;
+	text-decoration: underline;
+}
+.status-shutdown {
+	margin: auto;
+	padding: 24px 32px 56px;
+	text-align: center;
+}
+.status-shutdown-icon {
+	font-size: 2.5rem;
+	color: #0d6efd;
+	margin-bottom: 16px;
+}
+.status-shutdown .status-title {
+	font-size: 1.25rem;
+	margin-bottom: 8px;
+}
+/* The link goes on its own line under the message */
+.status-shutdown a {
+	display: block;
+	width: fit-content;
+	margin: 12px auto 0;
+}
+/* Shut down: only the logo and the message */
+body.shutdown > :not(#app_header):not(#status_shutdown),
+body.shutdown #available_count,
+body.shutdown #header_refresh,
+body.shutdown #wizard-steps {
+	display: none !important;
+}
+
+/* Reading Goodreads: moving grey stripes on the empty bar */
+#loading_track.reading {
+	background-image: linear-gradient(45deg, rgba(0, 0, 0, 0.09) 25%, transparent 25%, transparent 50%, rgba(0, 0, 0, 0.09) 50%, rgba(0, 0, 0, 0.09) 75%, transparent 75%, transparent);
+	background-size: 1rem 1rem;
+	animation: loading-stripes 1s linear infinite;
+}
+@keyframes loading-stripes {
+	from { background-position-x: 1rem; }
+	to { background-position-x: 0; }
+}
